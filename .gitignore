@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local market data dumps (drop-in CSV / Parquet files)
+data/*.csv
+data/*.tsv
+data/*.parquet
+data/*.zip
+
+# Secrets & local config
+.env
+.env.*
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
