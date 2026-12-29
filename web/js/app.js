@@ -14,7 +14,7 @@ import {
   renderWatchlist,
 } from './panels.js';
 
-const STATE_KEY = 'candela_state_v1';
+const STATE_KEY = 'candela_state_v2';
 
 class CandelaApp {
   constructor() {
@@ -22,9 +22,11 @@ class CandelaApp {
       XAUUSD: { bars: [], meta: { source: '—', baseSeconds: 14400 } },
       USDIDX: { bars: [], meta: { source: '—', baseSeconds: 14400 } },
     };
-    this.liveWs = null;
-    this.liveEnabled = false;
-    this.livePrice = null;
+    this.paneBars = {}; // live per-pane exact-TF bars cache
+    this.liveQuotes = { XAUUSD: null, USDIDX: null };
+    this.feedMode = 'auto'; // 'auto' (MT5 + Yahoo DXY) | 'public' (Binance XAUUSDT + Yahoo DXY) | 'local'
+    this.liveTimer = null;
+    this.liveEnabled = true;
 
     this.state = this._loadState();
     this.panes = [];
@@ -51,9 +53,9 @@ class CandelaApp {
       notifications: [],
       paper: { balance: 100, qty: 1.0, positions: [], closed: [] },
       paneConfigs: [
-        { id: 1, symbol: 'XAUUSD', tf: '4h', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [{ id: 'ema20', type: 'ema', len: 20, color: '#457b9d', width: 1.4, label: 'EMA 20' }, { id: 'ema200', type: 'ema', len: 200, color: '#9ca3af', width: 1.6, label: 'EMA 200' }] },
-        { id: 2, symbol: 'XAUUSD', tf: '1D', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [] },
-        { id: 3, symbol: 'USDIDX', tf: '4h', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [{ id: 'ema50', type: 'ema', len: 50, color: '#64b5f6', width: 1.4, label: 'EMA 50' }] },
+        { id: 1, symbol: 'XAUUSD', tf: '5m', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [{ id: 'ema20', type: 'ema', len: 20, color: '#457b9d', width: 1.4, label: 'EMA 20' }, { id: 'ema200', type: 'ema', len: 200, color: '#9ca3af', width: 1.6, label: 'EMA 200' }] },
+        { id: 2, symbol: 'XAUUSD', tf: '4h', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [] },
+        { id: 3, symbol: 'USDIDX', tf: '15m', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [{ id: 'ema50', type: 'ema', len: 50, color: '#64b5f6', width: 1.4, label: 'EMA 50' }] },
         { id: 4, symbol: 'USDIDX', tf: '1D', style: 'candles', scaleMode: 'regular', autoScale: true, invertScale: false, showVolume: true, indicators: [] },
       ],
     };
@@ -87,14 +89,129 @@ class CandelaApp {
     this._buildPanes();
     this._startLoop();
 
-    // Load real bars for our 2 V1 symbols in parallel
-    await Promise.all([this.loadSymbol('XAUUSD'), this.loadSymbol('USDIDX')]);
-    this.rebuildAllSeries(false);
+    // Auto-start live feeds immediately (XM MT5 first, free Binance/Yahoo fallback, archive fallback)
+    this.feedMode = this.state.feedMode || 'auto';
+    this.liveEnabled = this.feedMode !== 'local';
+    await this.loadAllPanesData(false);
     this._syncTopBar();
     this._updateStatusLine();
+    if (this.liveEnabled) this._startLivePolling();
 
-    // Open Watchlist briefly only on wide screens if desired — keep clean default like screenshot
     window.addEventListener('resize', () => this.panes.forEach((p) => p.resize()));
+  }
+
+  async loadAllPanesData(preserveView = false) {
+    if (this.feedMode === 'local') {
+      await Promise.all([this.loadSymbol('XAUUSD'), this.loadSymbol('USDIDX')]);
+      this.paneBars = {};
+      this.rebuildAllSeries(preserveView);
+      this._updateLivePill();
+      return;
+    }
+
+    await Promise.all(this.panes.map((p) => this.loadPaneLive(p, preserveView)));
+    await this._pollLiveTicks();
+    this._updateLivePill();
+  }
+
+  async loadPaneLive(pane, preserveView = false) {
+    const sym = pane.config.symbol;
+    const tf = pane.config.tf;
+    try {
+      const res = await fetch(`/api/live/bars?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}&provider=${encodeURIComponent(this.feedMode)}&count=3000`);
+      const data = await res.json();
+      if (res.ok && data.bars?.length) {
+        this.paneBars[pane.config.id] = { bars: data.bars, meta: data.meta || {} };
+        pane.config.session = this.state.session;
+        pane.config.decimals = SYMBOL_SPECS[sym]?.decimals ?? 2;
+        pane.config.isLive = Boolean(data.meta?.live);
+        pane.config.feedTag = data.meta?.source || 'LIVE';
+        pane.setBars(data.bars, { preserveView });
+        this.updateLegend(pane, null);
+        // Mirror latest bar meta for watchlist fallback
+        this.rawData[sym] = { bars: data.bars, meta: data.meta || {} };
+        return;
+      }
+    } catch (err) {
+      this.notify(`Live bars error (${sym} ${tf}): ${err.message}`);
+    }
+    // Fallback to local archive
+    await this.loadSymbol(sym);
+    this._rebuildPaneSeries(pane, preserveView);
+  }
+
+  _updateLivePill() {
+    const pill = document.getElementById('btnLiveFeed');
+    const lbl = document.getElementById('liveFeedLabel');
+    if (this.feedMode === 'local') {
+      pill.classList.remove('online', 'error');
+      lbl.textContent = 'Local History';
+      return;
+    }
+    const gSrc = this.liveQuotes.XAUUSD?.source || this.rawData.XAUUSD?.meta?.source || '';
+    const dSrc = this.liveQuotes.USDIDX?.source || this.rawData.USDIDX?.meta?.source || '';
+    const isRealLive = Boolean(this.liveQuotes.XAUUSD || this.liveQuotes.USDIDX);
+    pill.classList.toggle('online', isRealLive);
+    pill.classList.toggle('error', !isRealLive);
+    const shortG = gSrc.includes('XM-MT5') ? 'XM-MT5' : (gSrc.includes('BINANCE') ? 'Binance' : 'Gold');
+    const shortD = dSrc.includes('XM-MT5') ? 'MT5' : (dSrc.includes('YAHOO') ? 'DXY' : '');
+    lbl.textContent = isRealLive ? `Live · ${shortG}${shortD ? ' / ' + shortD : ''}` : 'Connecting…';
+  }
+
+  _startLivePolling() {
+    this._stopLivePolling();
+    this.liveTimer = setInterval(() => this._pollLiveTicks(), 1500);
+  }
+
+  _stopLivePolling() {
+    if (this.liveTimer) { clearInterval(this.liveTimer); this.liveTimer = null; }
+  }
+
+  async _pollLiveTicks() {
+    if (!this.liveEnabled) return;
+    try {
+      const r = await fetch(`/api/live/tick?provider=${encodeURIComponent(this.feedMode)}`);
+      if (!r.ok) return;
+      const ticks = await r.json();
+      let updated = false;
+      for (const sym of ['XAUUSD', 'USDIDX']) {
+        const tk = ticks[sym];
+        if (!tk || !Number.isFinite(tk.price)) continue;
+        this.liveQuotes[sym] = tk;
+        this._checkAlerts(sym, tk.price);
+        this._applyTickToPanes(sym, tk);
+        updated = true;
+      }
+      if (updated) {
+        this._updateLivePill();
+        this._updateStatusLine();
+        if (this.activeSidebar === 'watchlist' || this.activeSidebar === 'paper') this._refreshSidebar();
+      }
+    } catch {}
+  }
+
+  _applyTickToPanes(sym, tk) {
+    for (const p of this.panes) {
+      if (p.config.symbol !== sym || !p.bars.length) continue;
+      // Never mix a tick from a different feed/basis (e.g., futures vs cash DXY) into loaded bars
+      if (p.config.feedTag && tk.source && p.config.feedTag !== tk.source) continue;
+      const tfSec = TF_MAP[p.config.tf]?.sec || 300;
+      const bucket = Math.floor(tk.time / tfSec) * tfSec;
+      const last = p.bars[p.bars.length - 1];
+      const px = tk.price;
+      if (bucket > last.t) {
+        p.bars.push({ t: bucket, o: px, h: px, l: px, c: px, v: 1 });
+        p.setBars(p.bars, { preserveView: true });
+      } else {
+        last.c = px;
+        if (px > last.h) last.h = px;
+        if (px < last.l) last.l = px;
+        p.needsRender = true;
+      }
+      p.config.isLive = true;
+      p.config.feedTag = tk.source;
+      this.updateLegend(p, null);
+    }
   }
 
   async loadSymbol(sym) {
@@ -113,15 +230,20 @@ class CandelaApp {
   }
 
   getLatestQuote(sym) {
+    const live = this.liveQuotes[sym];
     const entry = this.rawData[sym];
     const bars = entry?.bars || [];
-    if (!bars.length) return { price: null, chg: null, chgPct: null, source: entry?.meta?.source || 'NONE' };
+    const prev = bars.length > 1 ? bars[bars.length - 2].c : (live?.prevClose ?? (bars[0]?.c || null));
+    if (live && this.liveEnabled) {
+      const chg = prev ? live.price - prev : 0;
+      const chgPct = prev ? (chg / prev) * 100 : 0;
+      return { price: live.price, bid: live.bid, ask: live.ask, spread: live.spread, chg, chgPct, source: live.source };
+    }
+    if (!bars.length) return { price: null, bid: null, ask: null, chg: null, chgPct: null, source: entry?.meta?.source || 'NONE' };
     const last = bars[bars.length - 1];
-    const prev = bars.length > 1 ? bars[bars.length - 2] : last;
-    const chg = last.c - prev.c;
-    const chgPct = prev.c ? (chg / prev.c) * 100 : 0;
-    const source = sym === 'XAUUSD' && this.liveEnabled ? 'BINANCE-PAXG' : (entry.meta?.source || 'LOCAL');
-    return { price: last.c, chg, chgPct, source };
+    const chg = prev ? last.c - prev : 0;
+    const chgPct = prev ? (chg / prev) * 100 : 0;
+    return { price: last.c, bid: last.c, ask: last.c, chg, chgPct, source: entry.meta?.source || 'LOCAL' };
   }
 
   _buildPanes() {
@@ -214,9 +336,10 @@ class CandelaApp {
     const chg = bar && prev ? bar.c - prev.c : 0;
     const chgPct = bar && prev && prev.c ? (chg / prev.c) * 100 : 0;
     const dirCls = bar && bar.c >= bar.o ? 'up' : 'dn';
+    const liveTk = this.liveEnabled ? this.liveQuotes[pane.config.symbol] : null;
     const spread = spec.spreadDefault;
-    const bid = bar ? bar.c - spread * 0.5 : null;
-    const ask = bar ? bar.c + spread * 0.5 : null;
+    const bid = liveTk?.bid ?? (bar ? bar.c - spread * 0.5 : null);
+    const ask = liveTk?.ask ?? (bar ? bar.c + spread * 0.5 : null);
 
     const indsHtml = (pane.config.indicators || []).map((ind) =>
       `<span class="legend-ind-chip"><span class="dot" style="background:${ind.color || '#64b5f6'}"></span>${ind.label || ind.type}<span class="x" data-rm="${ind.id}">×</span></span>`
@@ -285,21 +408,23 @@ class CandelaApp {
     }
   }
 
-  switchActiveSymbol(sym) {
+  async switchActiveSymbol(sym) {
     const p = this.activePane();
     if (!p) return;
     p.config.symbol = sym;
-    this._rebuildPaneSeries(p, false);
+    if (this.liveEnabled) await this.loadPaneLive(p, false);
+    else this._rebuildPaneSeries(p, false);
     this._syncTopBar();
     this.saveState();
     if (this.activeSidebar) this._refreshSidebar();
   }
 
-  switchActiveTf(tfId) {
+  async switchActiveTf(tfId) {
     const p = this.activePane();
     if (!p) return;
     p.config.tf = tfId;
-    this._rebuildPaneSeries(p, false);
+    if (this.liveEnabled) await this.loadPaneLive(p, false);
+    else this._rebuildPaneSeries(p, false);
     this._syncTopBar();
     this.saveState();
   }
@@ -346,62 +471,38 @@ class CandelaApp {
     }
   }
 
-  // ---- Optional Live Streaming (Public Binance PAXGUSDT WebSocket) ----
-  async toggleLiveFeed() {
-    const pill = document.getElementById('btnLiveFeed');
-    const lbl = document.getElementById('liveFeedLabel');
-
+  // ---- Live Feed Mode Picker ----
+  async setFeedMode(mode) {
+    this.feedMode = mode;
+    this.state.feedMode = mode;
+    this.liveEnabled = mode !== 'local';
+    this.saveState();
     if (this.liveEnabled) {
-      this.liveEnabled = false;
-      if (this.liveWs) { this.liveWs.close(); this.liveWs = null; }
-      pill.classList.remove('online', 'error');
-      lbl.textContent = 'Local History';
-      await this.loadSymbol('XAUUSD');
-      this.rebuildAllSeries(false);
-      this._updateStatusLine();
+      await this.loadAllPanesData(false);
+      this._startLivePolling();
+    } else {
+      this._stopLivePolling();
+      this.liveQuotes = { XAUUSD: null, USDIDX: null };
+      await this.loadAllPanesData(false);
+    }
+    this._updateStatusLine();
+  }
+
+  async toggleLiveFeed(anchorEl) {
+    if (!anchorEl) {
+      await this.setFeedMode(this.feedMode === 'local' ? 'auto' : 'local');
       return;
     }
-
-    lbl.textContent = 'Connecting…';
-    try {
-      const r = await fetch('/api/live/binance?interval=1m&limit=500');
-      const data = await r.json();
-      if (!r.ok || !data.bars?.length) throw new Error(data.error || 'Binance unreachable');
-
-      // Store proxy candles in live view (never overwrites user CSV!)
-      this.rawData.XAUUSD = { bars: data.bars, meta: { source: 'BINANCE-PAXG', baseSeconds: 60, baseTimeframe: '1m' } };
-      this.liveEnabled = true;
-      pill.classList.remove('error');
-      pill.classList.add('online');
-      lbl.textContent = 'Live · PAXG';
-      this.rebuildAllSeries(false);
-
-      const ws = new WebSocket('wss://stream.binance.com:9443/ws/paxgusdt@kline_1m');
-      this.liveWs = ws;
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          const k = msg.k;
-          if (!k) return;
-          const bar = { t: Math.floor(k.t / 1000), o: Number(k.o), h: Number(k.h), l: Number(k.l), c: Number(k.c), v: Number(k.v) };
-          const arr = this.rawData.XAUUSD.bars;
-          if (arr.length && arr[arr.length - 1].t === bar.t) arr[arr.length - 1] = bar;
-          else arr.push(bar);
-          this._checkAlerts('XAUUSD', bar.c);
-          for (const p of this.panes) {
-            if (p.config.symbol === 'XAUUSD') this._rebuildPaneSeries(p, true);
-          }
-          if (this.activeSidebar === 'watchlist' || this.activeSidebar === 'paper') this._refreshSidebar();
-        } catch {}
-      };
-      ws.onerror = () => { pill.classList.add('error'); lbl.textContent = 'Stream error'; };
-      this._updateStatusLine();
-      this.notify('Live Binance PAXGUSDT 1m proxy active (tagged clearly on legend).');
-    } catch (err) {
-      pill.classList.add('error');
-      lbl.textContent = 'Local History';
-      this.notify(`Live feed failed: ${err.message}`);
-    }
+    const pop = this._openPopover(anchorEl, `
+      <div class="pop-title">Live Data Source</div>
+      <button class="pop-item ${this.feedMode === 'auto' ? 'active' : ''}" data-fm="auto">Auto Live<small>XM MT5 + Yahoo DXY</small></button>
+      <button class="pop-item ${this.feedMode === 'public' ? 'active' : ''}" data-fm="public">Free Public Live<small>Binance XAUUSDT + Yahoo DXY</small></button>
+      <div class="pop-sep"></div>
+      <button class="pop-item ${this.feedMode === 'local' ? 'active' : ''}" data-fm="local">Local Archive<small>2018–2026 zip / CSV</small></button>`);
+    pop.querySelectorAll('[data-fm]').forEach((b) => b.onclick = () => {
+      this.setFeedMode(b.dataset.fm);
+      this._closePopover();
+    });
   }
 
   _syncTopBar() {
@@ -659,7 +760,7 @@ class CandelaApp {
     // Undo / Redo / Live / Import
     document.getElementById('btnUndo').onclick = () => this.drawings.undo();
     document.getElementById('btnRedo').onclick = () => this.drawings.redo();
-    document.getElementById('btnLiveFeed').onclick = () => this.toggleLiveFeed();
+    document.getElementById('btnLiveFeed').onclick = (e) => this.toggleLiveFeed(e.currentTarget);
     document.getElementById('btnImportCsv').onclick = () => this.openCsvImport();
 
     // Grid layout switcher
@@ -677,6 +778,7 @@ class CandelaApp {
       pop.querySelectorAll('[data-gl]').forEach((b) => b.onclick = () => {
         this.state.layout = Number(b.dataset.gl);
         this._buildPanes();
+        if (this.liveEnabled) this.loadAllPanesData(false);
         this.saveState();
         this._closePopover();
       });

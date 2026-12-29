@@ -24,6 +24,7 @@ import mimetypes
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,6 +88,11 @@ DXY_WEIGHTS = {
 }
 
 # Optional MT5 detection (never required to start server)
+_MT5_LOCK = threading.Lock()
+_MT5_OFFSET_CACHE: Dict[str, float] = {"sec": 0.0, "checked": 0.0}
+_YAHOO_TICK_CACHE: Dict[str, object] = {"ts": 0.0, "data": None}
+_BINANCE_TICK_CACHE: Dict[str, object] = {"ts": 0.0, "data": None}
+
 try:
     import MetaTrader5 as mt5  # type: ignore
 
@@ -465,79 +471,336 @@ def _safe_script_path(name: str) -> Optional[Path]:
     return candidate
 
 
-def _fetch_binance_paxg_klines(interval: str = "5m", limit: int = 500) -> Tuple[Optional[List[dict]], Optional[str]]:
-    """Fetch public PAXGUSDT klines from Binance as an optional live gold proxy fallback."""
+def _fetch_binance_xau_klines(interval: str = "5m", limit: int = 1000) -> Tuple[Optional[List[dict]], Optional[str], Optional[str]]:
+    """Fetch public gold klines from Binance Futures XAUUSDT (fallback: Spot PAXGUSDT)."""
     allowed = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"}
-    iv = interval if interval in allowed else "5m"
-    lim = max(10, min(int(limit), 1000))
-    url = f"https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval={iv}&limit={lim}"
+    iv = interval.lower() if interval.lower() in allowed else "5m"
+    lim = max(50, min(int(limit), 1000))
+    endpoints = (
+        ("BINANCE-XAUUSDT", f"https://fapi.binance.com/fapi/v1/klines?symbol=XAUUSDT&interval={iv}&limit={lim}"),
+        ("BINANCE-PAXGUSDT", f"https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval={iv}&limit={lim}"),
+    )
+    last_err = ""
+    for src_tag, url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Candela/1.0"})
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            bars = [
+                {
+                    "t": int(r[0] // 1000),
+                    "o": float(r[1]),
+                    "h": float(r[2]),
+                    "l": float(r[3]),
+                    "c": float(r[4]),
+                    "v": float(r[5]),
+                }
+                for r in raw
+            ]
+            if bars:
+                return bars, src_tag, None
+        except Exception as exc:
+            last_err = str(exc)
+    return None, None, last_err or "Binance unavailable"
+
+
+def _fetch_binance_xau_tick() -> Optional[dict]:
+    """Fetch live public XAUUSDT perp tick (cached 1s)."""
+    now = time.time()
+    if _BINANCE_TICK_CACHE["data"] and now - float(_BINANCE_TICK_CACHE["ts"]) < 1.0:
+        return _BINANCE_TICK_CACHE["data"]  # type: ignore
+    for src_tag, url in (
+        ("BINANCE-XAUUSDT", "https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=XAUUSDT"),
+        ("BINANCE-PAXGUSDT", "https://api.binance.com/api/v3/ticker/bookTicker?symbol=PAXGUSDT"),
+    ):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Candela/1.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+            bid = float(j["bidPrice"])
+            ask = float(j["askPrice"])
+            if bid > 0 and ask > 0:
+                out = {
+                    "bid": bid,
+                    "ask": ask,
+                    "price": round((bid + ask) / 2, 2),
+                    "spread": round(ask - bid, 2),
+                    "time": int(now),
+                    "source": src_tag,
+                }
+                _BINANCE_TICK_CACHE["ts"] = now
+                _BINANCE_TICK_CACHE["data"] = out
+                return out
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_yahoo_dxy_bars(tf: str = "15m") -> Tuple[Optional[List[dict]], Optional[str]]:
+    """Fetch free DXY (DX-Y.NYB) OHLC bars from Yahoo Finance public chart API."""
+    cfg = {
+        "1m": ("1m", "5d"),
+        "5m": ("5m", "30d"),
+        "15m": ("15m", "60d"),
+        "30m": ("30m", "60d"),
+        "1h": ("60m", "1y"),
+        "4h": ("60m", "2y"),
+        "1D": ("1d", "5y"),
+        "1W": ("1wk", "10y"),
+        "1M": ("1mo", "max"),
+    }.get(tf, ("15m", "60d"))
+    iv, rng = cfg
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/DX-Y.NYB?interval={iv}&range={rng}"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Candela/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        bars = [
-            {
-                "t": int(r[0] // 1000),
-                "o": float(r[1]),
-                "h": float(r[2]),
-                "l": float(r[3]),
-                "c": float(r[4]),
-                "v": float(r[5]),
-            }
-            for r in raw
-        ]
-        return bars, None
+            payload = json.loads(resp.read().decode("utf-8"))
+        res = payload["chart"]["result"][0]
+        timestamps = res.get("timestamp") or []
+        q = res["indicators"]["quote"][0]
+        opens, highs, lows, closes = q.get("open", []), q.get("high", []), q.get("low", []), q.get("close", [])
+        vols = q.get("volume", []) or [0] * len(timestamps)
+        bars: List[dict] = []
+        for i, ts in enumerate(timestamps):
+            o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+            if o is None or h is None or l is None or c is None:
+                continue
+            bars.append({"t": int(ts), "o": round(float(o), 4), "h": round(float(h), 4), "l": round(float(l), 4), "c": round(float(c), 4), "v": float(vols[i] or 0)})
+        # Aggregate 60m -> 4h cleanly on UTC clock boundaries
+        if tf == "4h" and bars:
+            agg: Dict[int, dict] = {}
+            for b in bars:
+                key = (b["t"] // 14400) * 14400
+                cur = agg.get(key)
+                if cur is None:
+                    agg[key] = {"t": key, "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"], "v": b["v"]}
+                else:
+                    cur["h"] = max(cur["h"], b["h"])
+                    cur["l"] = min(cur["l"], b["l"])
+                    cur["c"] = b["c"]
+                    cur["v"] += b["v"]
+            bars = [agg[k] for k in sorted(agg.keys())]
+        # Ensure latest live regularMarketPrice is reflected on last candle
+        meta_px = res.get("meta", {}).get("regularMarketPrice")
+        if bars and meta_px is not None:
+            px = round(float(meta_px), 4)
+            bars[-1]["c"] = px
+            bars[-1]["h"] = max(bars[-1]["h"], px)
+            bars[-1]["l"] = min(bars[-1]["l"], px)
+        return bars if bars else None, None
     except Exception as exc:
         return None, str(exc)
+
+
+def _fetch_yahoo_dxy_tick() -> Optional[dict]:
+    """Fetch live DXY quote (cached 3s to avoid rate limits)."""
+    now = time.time()
+    if _YAHOO_TICK_CACHE["data"] and now - float(_YAHOO_TICK_CACHE["ts"]) < 3.0:
+        return _YAHOO_TICK_CACHE["data"]  # type: ignore
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/DX-Y.NYB?interval=1m&range=1d"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        meta = payload["chart"]["result"][0]["meta"]
+        px = float(meta["regularMarketPrice"])
+        prev = float(meta.get("chartPreviousClose") or px)
+        t_val = int(meta.get("regularMarketTime") or now)
+        out = {
+            "bid": round(px - 0.005, 3),
+            "ask": round(px + 0.005, 3),
+            "price": round(px, 3),
+            "prevClose": round(prev, 3),
+            "spread": 0.01,
+            "time": t_val,
+            "source": "YAHOO-DXY",
+        }
+        _YAHOO_TICK_CACHE["ts"] = now
+        _YAHOO_TICK_CACHE["data"] = out
+        return out
+    except Exception:
+        return None
+
+
+def _mt5_ensure_init() -> bool:
+    if not HAS_MT5_PKG:
+        return False
+    return bool(mt5.initialize())
+
+
+def _find_mt5_symbol(logical_sym: str, allow_futures: bool = False) -> Optional[str]:
+    """Find best active MT5 symbol with live quotes (handles XM GOLD.i#, XAUUSD, spot USDX)."""
+    preferred = (
+        ("GOLD.i#", "GOLD", "XAUUSD", "XAUUSDm", "XAUUSDmicro", "GOLDmicro", "GOLD24-7.i#")
+        if logical_sym == "XAUUSD"
+        else (("USDX", "USDX.i#", "DXY", "USDIDX", "USDX-MAR27", "USDX-JUN27", "DX") if allow_futures else ("USDX", "USDX.i#", "DXY", "USDIDX"))
+    )
+    for name in preferred:
+        if mt5.symbol_info(name):
+            mt5.symbol_select(name, True)
+            tk = mt5.symbol_info_tick(name)
+            if tk and (tk.bid > 0 or tk.ask > 0):
+                return name
+    # Fallback scan for any live spot matching symbol (never mix futures into cash index)
+    if logical_sym == "USDIDX" and not allow_futures:
+        return None
+    keys = ("XAUUSD", "GOLD") if logical_sym == "XAUUSD" else ("USDX", "DXY", "USDIDX")
+    for s in (mt5.symbols_get() or []):
+        up = s.name.upper()
+        if any(k in up for k in keys) and not any(skip in up for skip in ("MINING", "CORP", "BARRICK", "KINROSS", "FIELD", "OCEAN", "SANDSTORM", "SACHS")):
+            mt5.symbol_select(s.name, True)
+            tk = mt5.symbol_info_tick(s.name)
+            if tk and (tk.bid > 0 or tk.ask > 0):
+                return s.name
+    return None
+
+
+def _mt5_server_offset_sec(sym_name: str) -> int:
+    """Compute MT5 broker server time offset relative to UTC (e.g., XM = +7200s EET / +10800s EEST)."""
+    now = time.time()
+    if now - float(_MT5_OFFSET_CACHE["checked"]) < 60.0:
+        return int(_MT5_OFFSET_CACHE["sec"])
+    tk = mt5.symbol_info_tick(sym_name)
+    if tk and tk.time > 0:
+        off = int(round((tk.time - now) / 1800.0) * 1800)
+        # Guard against stale closed-market ticks (>12h)
+        if abs(off) <= 14400:
+            _MT5_OFFSET_CACHE["sec"] = off
+            _MT5_OFFSET_CACHE["checked"] = now
+            return off
+    return int(_MT5_OFFSET_CACHE["sec"])
 
 
 def _mt5_status() -> dict:
     if not HAS_MT5_PKG:
         return {"available": False, "reason": "Python package 'MetaTrader5' is not installed (optional)."}
-    try:
-        ok = mt5.initialize()
-        if not ok:
-            return {"available": False, "reason": f"MT5 terminal not running: {mt5.last_error()}"}
-        info = mt5.terminal_info()
-        acct = mt5.account_info()
-        gold_sym = next((s for s in ("GOLD", "XAUUSD", "XAUUSDm", "XAUUSDmicro", "GOLDmicro") if mt5.symbol_info(s)), None)
-        dxy_sym = next((s for s in ("USDX", "DXY", "USDIDX", "USDX-DEC", "DX") if mt5.symbol_info(s)), None)
-        return {
-            "available": True,
-            "connected": bool(info and info.connected),
-            "broker": acct.company if acct else "",
-            "server": acct.server if acct else "",
-            "goldSymbol": gold_sym,
-            "dxySymbol": dxy_sym,
-        }
-    except Exception as exc:
-        return {"available": False, "reason": str(exc)}
+    with _MT5_LOCK:
+        try:
+            if not _mt5_ensure_init():
+                return {"available": False, "reason": f"MT5 terminal not running: {mt5.last_error()}"}
+            info = mt5.terminal_info()
+            acct = mt5.account_info()
+            gold_sym = _find_mt5_symbol("XAUUSD")
+            dxy_sym = _find_mt5_symbol("USDIDX")
+            return {
+                "available": True,
+                "connected": bool(info and info.connected),
+                "broker": acct.company if acct else "",
+                "server": acct.server if acct else "",
+                "goldSymbol": gold_sym,
+                "dxySymbol": dxy_sym,
+            }
+        except Exception as exc:
+            return {"available": False, "reason": str(exc)}
+
+
+def _mt5_tick(logical_sym: str, allow_futures: bool = False) -> Optional[dict]:
+    if not HAS_MT5_PKG:
+        return None
+    with _MT5_LOCK:
+        try:
+            if not _mt5_ensure_init():
+                return None
+            found = _find_mt5_symbol(logical_sym, allow_futures=allow_futures)
+            if not found:
+                return None
+            tk = mt5.symbol_info_tick(found)
+            if not tk or (tk.bid <= 0 and tk.ask <= 0):
+                return None
+            off = _mt5_server_offset_sec(found)
+            bid = float(tk.bid or tk.ask)
+            ask = float(tk.ask or tk.bid)
+            dec = 2 if logical_sym == "XAUUSD" else 3
+            return {
+                "bid": round(bid, dec),
+                "ask": round(ask, dec),
+                "price": round((bid + ask) / 2, dec),
+                "spread": round(ask - bid, dec),
+                "time": int(tk.time - off),
+                "mt5Symbol": found,
+                "source": f"XM-MT5 ({found})",
+            }
+        except Exception:
+            return None
 
 
 def _mt5_bars(symbol: str, timeframe: str, count: int) -> Tuple[Optional[List[dict]], Optional[dict], Optional[str]]:
     if not HAS_MT5_PKG:
         return None, None, "MetaTrader5 package not installed"
-    if not mt5.initialize():
-        return None, None, f"MT5 init failed: {mt5.last_error()}"
-    tf_map = {
-        "1m": mt5.TIMEFRAME_M1, "2m": mt5.TIMEFRAME_M2, "3m": mt5.TIMEFRAME_M3,
-        "5m": mt5.TIMEFRAME_M5, "15m": mt5.TIMEFRAME_M15, "30m": mt5.TIMEFRAME_M30,
-        "1h": mt5.TIMEFRAME_H1, "4h": mt5.TIMEFRAME_H4, "1D": mt5.TIMEFRAME_D1,
-    }
-    mt5_tf = tf_map.get(timeframe, mt5.TIMEFRAME_H1)
-    candidates = ("GOLD", "XAUUSD", "XAUUSDm", "XAUUSDmicro", "GOLDmicro") if symbol == "XAUUSD" else ("USDX", "DXY", "USDIDX", "DX")
-    found = next((s for s in candidates if mt5.symbol_info(s)), None)
-    if not found:
-        return None, None, f"No matching MT5 symbol found for {symbol}"
-    mt5.symbol_select(found, True)
-    rates = mt5.copy_rates_from_pos(found, mt5_tf, 0, max(50, min(int(count), 100000)))
-    if rates is None or len(rates) == 0:
-        return None, None, f"MT5 returned no rates for {found}: {mt5.last_error()}"
-    bars = [
-        {"t": int(r["time"]), "o": float(r["open"]), "h": float(r["high"]), "l": float(r["low"]), "c": float(r["close"]), "v": float(r["tick_volume"])}
-        for r in rates
-    ]
-    return bars, {"symbol": symbol, "mt5Symbol": found, "source": "XM-MT5", "baseTimeframe": timeframe, "barsCount": len(bars)}, None
+    with _MT5_LOCK:
+        try:
+            if not _mt5_ensure_init():
+                return None, None, f"MT5 init failed: {mt5.last_error()}"
+            tf_map = {
+                "1m": mt5.TIMEFRAME_M1, "2m": mt5.TIMEFRAME_M2, "3m": mt5.TIMEFRAME_M3,
+                "5m": mt5.TIMEFRAME_M5, "15m": mt5.TIMEFRAME_M15, "30m": mt5.TIMEFRAME_M30,
+                "1h": mt5.TIMEFRAME_H1, "4h": mt5.TIMEFRAME_H4, "1D": mt5.TIMEFRAME_D1,
+                "1W": mt5.TIMEFRAME_W1, "1M": mt5.TIMEFRAME_MN1,
+            }
+            mt5_tf = tf_map.get(timeframe, mt5.TIMEFRAME_M5)
+            found = _find_mt5_symbol(symbol)
+            if not found:
+                return None, None, f"No live MT5 symbol found for {symbol}"
+            mt5.symbol_select(found, True)
+            rates = mt5.copy_rates_from_pos(found, mt5_tf, 0, max(50, min(int(count), 50000)))
+            if rates is None or len(rates) == 0:
+                return None, None, f"MT5 returned no rates for {found}: {mt5.last_error()}"
+            off = _mt5_server_offset_sec(found)
+            tf_sec = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1D": 86400, "1W": 604800, "1M": 2592000}.get(timeframe, 300)
+            bars = [
+                {
+                    "t": int(r["time"]) - off,
+                    "o": float(r["open"]),
+                    "h": float(r["high"]),
+                    "l": float(r["low"]),
+                    "c": float(r["close"]),
+                    "v": float(r["tick_volume"]),
+                }
+                for r in rates
+            ]
+            return bars, {
+                "symbol": symbol,
+                "mt5Symbol": found,
+                "source": f"XM-MT5 ({found})",
+                "baseTimeframe": timeframe,
+                "baseSeconds": tf_sec,
+                "barsCount": len(bars),
+                "serverOffsetSec": off,
+                "live": True,
+            }, None
+        except Exception as exc:
+            return None, None, str(exc)
+
+
+def _load_live_bars_auto(symbol: str, tf: str, provider: str = "auto", count: int = 3000) -> Tuple[List[dict], dict]:
+    """Smart live bar loader: XM MT5 first (exact broker feed), then free public feeds, then local archive."""
+    sym = symbol.upper()
+    tf_sec = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1D": 86400, "1W": 604800, "1M": 2592000}.get(tf, 300)
+
+    if sym == "XAUUSD":
+        if provider in ("auto", "mt5"):
+            bars, meta, _ = _mt5_bars("XAUUSD", tf, count)
+            if bars and meta:
+                return bars, meta
+        if provider in ("auto", "public", "binance"):
+            bars, src_tag, _ = _fetch_binance_xau_klines(tf, 1000)
+            if bars and src_tag:
+                return bars, {"symbol": sym, "source": src_tag, "baseTimeframe": tf, "baseSeconds": tf_sec, "barsCount": len(bars), "live": True}
+    else:
+        if provider in ("auto", "mt5"):
+            bars, meta, _ = _mt5_bars("USDIDX", tf, count)
+            if bars and meta:
+                return bars, meta
+        if provider in ("auto", "public", "yahoo"):
+            bars, _ = _fetch_yahoo_dxy_bars(tf)
+            if bars:
+                return bars, {"symbol": sym, "source": "YAHOO-DXY", "baseTimeframe": tf, "baseSeconds": tf_sec, "barsCount": len(bars), "live": True}
+
+    # Final fallback: local archive
+    bars, meta = load_symbol_bars(sym)
+    meta = dict(meta)
+    meta["live"] = False
+    return bars, meta
 
 
 class CandelaHandler(SimpleHTTPRequestHandler):
@@ -644,14 +907,40 @@ class CandelaHandler(SimpleHTTPRequestHandler):
             self._send_json({"bars": bars, "meta": meta})
             return
 
+        if path == "/api/live/bars":
+            symbol = qs.get("symbol", ["XAUUSD"])[0].upper()
+            tf = qs.get("tf", ["5m"])[0]
+            provider = qs.get("provider", ["auto"])[0].lower()
+            count = int(qs.get("count", ["3000"])[0])
+            bars, meta = _load_live_bars_auto(symbol, tf, provider, count)
+            if not bars:
+                self._send_json({"bars": [], "meta": meta}, status=404)
+                return
+            self._send_json({"bars": bars, "meta": meta})
+            return
+
+        if path == "/api/live/tick":
+            provider = qs.get("provider", ["auto"])[0].lower()
+            gold = None
+            dxy = None
+            if provider in ("auto", "mt5"):
+                gold = _mt5_tick("XAUUSD")
+                dxy = _mt5_tick("USDIDX")
+            if gold is None and provider in ("auto", "public", "binance"):
+                gold = _fetch_binance_xau_tick()
+            if dxy is None and provider in ("auto", "public", "yahoo"):
+                dxy = _fetch_yahoo_dxy_tick()
+            self._send_json({"XAUUSD": gold, "USDIDX": dxy, "serverTime": int(time.time())})
+            return
+
         if path == "/api/live/binance":
             iv = qs.get("interval", ["5m"])[0]
             limit = int(qs.get("limit", ["500"])[0])
-            bars, err = _fetch_binance_paxg_klines(iv, limit)
-            if err:
-                self._send_json({"error": err}, status=502)
+            bars, src_tag, err = _fetch_binance_xau_klines(iv, limit)
+            if err or not bars:
+                self._send_json({"error": err or "Unavailable"}, status=502)
                 return
-            self._send_json({"bars": bars, "meta": {"symbol": "XAUUSD", "source": "BINANCE-PAXGUSDT", "baseTimeframe": iv}})
+            self._send_json({"bars": bars, "meta": {"symbol": "XAUUSD", "source": src_tag, "baseTimeframe": iv, "live": True}})
             return
 
         # Serve static files cleanly with SPA fallback to index.html
